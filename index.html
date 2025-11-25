@@ -1,0 +1,657 @@
+<!doctype html>
+<html lang="hu">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ubuntu terminál emulátor (Apache2, dnsmasq, Samba)</title>
+<style>
+  :root {
+    --bg:#0f111a; --panel:#1b1e28; --accent:#7aa2f7; --ok:#9ece6a; --warn:#e0af68; --err:#f7768e; --txt:#e5e9f0; --muted:#a9b1d6;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--txt);font:14px/1.5 ui-monospace,Consolas,Menlo,monospace}
+  header{padding:12px 16px;background:#12141c;border-bottom:1px solid #222638;display:flex;justify-content:space-between;align-items:center}
+  h1{margin:0;font-size:16px;color:var(--accent)}
+  main{padding:16px}
+  .card{background:var(--panel);border:1px solid #222638;border-radius:8px;padding:12px;margin-bottom:16px}
+  .terminal{border:1px solid #222638;border-radius:8px;background:#0a0d16;overflow:hidden}
+  .term-header{display:flex;gap:8px;align-items:center;padding:8px 10px;background:#0d1020;border-bottom:1px solid #222638}
+  .dot{width:10px;height:10px;border-radius:50%}
+  .red{background:#ff5f56}.yellow{background:#ffbd2e}.green{background:#27c93f}
+  .term-body{height:480px;overflow:auto;padding:10px}
+  .line{white-space:pre-wrap;word-break:break-word}
+  .ok{color:var(--ok)} .warn{color:var(--warn)} .err{color:var(--err)}
+  .input-row{display:flex;gap:8px;border-top:1px solid #222638;padding:8px;background:#0d1020}
+  input{flex:1;padding:8px 10px;border-radius:6px;border:1px solid #222638;background:#0f1324;color:var(--txt)}
+  .btn{padding:8px 12px;border:1px solid #2a2f43;border-radius:6px;background:#141826;color:var(--txt);cursor:pointer}
+  .small{font-size:12px;color:var(--muted)}
+  .status{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  code.inline{background:#0f1324;border:1px solid #222638;border-radius:4px;padding:2px 6px}
+</style>
+</head>
+<body>
+<header>
+  <h1>Ubuntu terminál emulátor</h1>
+  <div class="small">Szimulált parancsok, szolgáltatások és csomagok</div>
+</header>
+<main>
+  <section class="card terminal">
+    <div class="term-header">
+      <span class="dot red"></span><span class="dot yellow"></span><span class="dot green"></span>
+      <span class="small">user@ubuntu-sim:~</span>
+    </div>
+    <div id="out" class="term-body"></div>
+    <div class="input-row">
+      <span class="small">user@ubuntu-sim:~$</span>
+      <input id="in" placeholder="Írj be egy parancsot, pl. apt install apache2">
+      <button id="run" class="btn">Futtatás</button>
+    </div>
+  </section>
+<!-- Nano editor overlay -->
+<div id="nanoOverlay" style="display:none; position:fixed; top:0; left:0; right:0; bottom:0;
+     background:#0a0d16; color:#e5e9f0; z-index:1000; padding:16px; flex-direction:column;">
+  <div style="margin-bottom:8px; font-weight:bold;">nano editor — <span id="nanoFile"></span></div>
+  <textarea id="nanoText" style="width:100%; height:80%; background:#0f1324; color:#e5e9f0;
+            border:1px solid #222638; border-radius:6px; padding:8px; font-family:monospace;"></textarea>
+  <div style="margin-top:8px;">
+    <button id="nanoSave" class="btn">Ctrl+O (Mentés)</button>
+    <button id="nanoExit" class="btn">Ctrl+X (Kilépés)</button>
+  </div>
+</div>
+
+  <section class="card">
+    <div class="status">
+      <div>
+        <div class="small">Szolgáltatások állapota</div>
+        <div id="svc">apache2: áll • dnsmasq: áll • smbd: áll • nmbd: áll</div>
+      </div>
+      <div>
+        <div class="small">Telepített csomagok</div>
+        <div id="pkg">apache2: nincs • dnsmasq: nincs • samba: nincs</div>
+      </div>
+    </div>
+    <div class="small" style="margin-top:8px">
+      Tipp: <code class="inline">apt update</code>, <code class="inline">apt install apache2</code>, <code class="inline">systemctl start apache2</code>,
+      <code class="inline">echo "address=/example.com/1.2.3.4" >> /etc/dnsmasq.conf</code>, <code class="inline">systemctl restart dnsmasq</code>, <code class="inline">ping example.com</code>
+    </div>
+  </section>
+</main>
+
+<script>
+/* ====================== ÁLLAPOT ====================== */
+const FS = class {
+  constructor(){
+    this.cwd = '/home/user';
+    this.tree = {
+      '/': { type:'dir' },
+      '/home': { type:'dir' },
+      '/home/user': { type:'dir' },
+      '/etc': { type:'dir' },
+      '/etc/hosts': { type:'file', content:'127.0.0.1 localhost\n127.0.1.1 ubuntu-sim\n' },
+      '/etc/resolv.conf': { type:'file', content:'nameserver 8.8.8.8\n' },
+      '/etc/apache2': { type:'dir' },
+      '/etc/apache2/apache2.conf': { type:'file', content:'# Apache2 Config (sim)\nDocumentRoot /var/www/html\n' },
+      '/etc/dnsmasq.conf': { type:'file', content:'# dnsmasq (sim)\n' },
+      '/etc/samba': { type:'dir' },
+      '/etc/samba/smb.conf': { type:'file', content:'[global]\n  workgroup = WORKGROUP\n  server role = standalone server\n  map to guest = Bad User\n[share]\n  path = /srv/samba/share\n  read only = no\n  guest ok = yes\n' },
+      '/srv': { type:'dir' },
+      '/srv/samba': { type:'dir' },
+      '/srv/samba/share': { type:'dir' },
+      '/var': { type:'dir' },
+      '/var/www': { type:'dir' },
+      '/var/www/html': { type:'dir' },
+      '/var/www/html/index.html': { type:'file', content:'<h1>Üdv az emulált Apache szerveren!</h1>\n' },
+      // Apache2
+  '/etc/apache2': { type:'dir' },
+  '/etc/apache2/apache2.conf': { type:'file', content:'# Apache2 main config\n' },
+  '/etc/apache2/ports.conf': { type:'file', content:'Listen 80\n' },
+  '/etc/apache2/sites-available': { type:'dir' },
+  '/etc/apache2/sites-available/000-default.conf': {
+  type: 'file',
+  content: `<VirtualHost *:80>
+    # The ServerName directive sets the request scheme, hostname and port that
+    # the server uses to identify itself. This is used when creating
+    # redirection URLs. In the context of virtual hosts, the ServerName
+    # specifies what hostname must appear in the request's Host: header to
+    # match this virtual host. For the default virtual host (this file) this
+    # value is not decisive as it is used as a last resort host regardless.
+    # However, you must set it for any further virtual host explicitly.
+    #ServerName www.example.com
+
+    ServerAdmin webmaster@localhost
+    DocumentRoot /var/www/html
+
+    # Available loglevels: trace8, ..., trace1, debug, info, notice, warn,
+    # error, crit, alert, emerg.
+    # It is also possible to configure the loglevel for particular
+    # modules, e.g.
+    #LogLevel info ssl:warn
+
+    ErrorLog \${APACHE_LOG_DIR}/error.log
+    CustomLog \${APACHE_LOG_DIR}/access.log combined
+
+    # For most configuration files from conf-available/, which are
+    # enabled or disabled at a global level, it is possible to
+    # include a line for only one particular virtual host. For example the
+    # following line enables the CGI configuration for this host only
+    # after it has been globally disabled with "a2disconf".
+    #Include conf-available/serve-cgi-bin.conf
+</VirtualHost>
+`
+},
+  '/etc/apache2/sites-enabled': { type:'dir' },
+  '/etc/apache2/mods-available': { type:'dir' },
+  '/etc/apache2/mods-enabled': { type:'dir' },
+  '/var/www': { type:'dir' },
+  '/var/www/html': { type:'dir' },
+  '/var/www/html/index.html': { type:'file', content:'<h1>It works!</h1>\n' },
+
+  // dnsmasq
+  '/etc/dnsmasq.conf': { type:'file', content:'# dnsmasq config\n' },
+  '/etc/dnsmasq.d': { type:'dir' },
+  '/var/lib/misc': { type:'dir' },
+  '/var/lib/misc/dnsmasq.leases': { type:'file', content:'' },
+
+  // Samba
+  '/etc/samba': { type:'dir' },
+  '/etc/samba/smb.conf': { type:'file', content:'[global]\nworkgroup = WORKGROUP\n' },
+  '/var/lib/samba': { type:'dir' },
+  '/srv/samba': { type:'dir' },
+  '/srv/samba/share': { type:'dir' },
+       
+    };
+  }
+  resolve(path){
+    if (!path) return this.cwd;
+    if (path.startsWith('/')) return path;
+    const parts = (this.cwd + '/' + path).split('/').filter(Boolean);
+    const out = [];
+    for (const p of parts){
+      if (p === '.') continue;
+      if (p === '..') out.pop(); else out.push(p);
+    }
+    return '/' + out.join('/');
+  }
+  exists(path){ return !!this.tree[path]; }
+  isDir(path){ return this.exists(path) && this.tree[path].type === 'dir'; }
+  isFile(path){ return this.exists(path) && this.tree[path].type === 'file'; }
+  mkdir(path){ const p = this.resolve(path); if (this.exists(p)) throw new Error('már létezik'); this.tree[p] = { type:'dir' }; }
+  rmdir(path){ const p = this.resolve(path); if (!this.isDir(p)) throw new Error('nincs ilyen könyvtár'); const has = Object.keys(this.tree).some(k => k !== p && k.startsWith(p+'/')); if (has) throw new Error('nem üres'); delete this.tree[p]; }
+  ls(path){
+    const p = this.resolve(path || this.cwd);
+    const prefix = p === '/' ? '/' : p + '/';
+    return Object.keys(this.tree)
+      .filter(k => k.startsWith(prefix) && k !== p && !k.slice(prefix.length).includes('/'))
+      .map(k => k.slice(prefix.length));
+  }
+  read(path){ const p = this.resolve(path); if (!this.isFile(p)) throw new Error('nincs ilyen fájl'); return this.tree[p].content || ''; }
+  write(path, content){ const p = this.resolve(path); if (!this.exists(p)) this.tree[p] = { type:'file', content:'' }; if (!this.isFile(p)) throw new Error('nem fájl'); this.tree[p].content = content; }
+  append(path, content){ const p = this.resolve(path); if (!this.exists(p)) this.tree[p] = { type:'file', content:'' }; if (!this.isFile(p)) throw new Error('nem fájl'); this.tree[p].content += content; }
+  rm(path){ const p = this.resolve(path); if (!this.isFile(p)) throw new Error('nincs ilyen fájl'); delete this.tree[p]; }
+  mv(src,dst){ const s = this.resolve(src), d = this.resolve(dst); if (!this.exists(s)) throw new Error('forrás nem létezik'); this.tree[d] = this.tree[s]; delete this.tree[s]; }
+  cp(src,dst){ const s = this.resolve(src), d = this.resolve(dst); if (!this.exists(s)) throw new Error('forrás nem létezik'); const obj = this.tree[s]; this.tree[d] = obj.type==='file' ? { type:'file', content: obj.content } : { type:'dir' }; }
+};
+const fs = new FS();
+const state = {
+  hostname: 'ubuntu-sim',
+  env: { PATH:'/usr/bin:/bin:/usr/sbin:/sbin', HOME:'/home/user', USER:'user' },
+  history: [],
+  packages: { apache2:false, dnsmasq:false, samba:false },
+  services: { apache2:'stopped', dnsmasq:'stopped', smbd:'stopped', nmbd:'stopped' },
+  processes: { nextPid: 1000, table: [] },
+  dns: { overrides: {} }, // domain -> IP (dnsmasq config alapján)
+  aptUpdated: false,
+  aptCache: ['apache2','dnsmasq','samba','curl','nano']
+};
+
+/* ====================== SEGÉD ====================== */
+const $ = sel => document.querySelector(sel);
+const out = $('#out');
+const input = $('#in');
+
+function print(s, cls){ const div = document.createElement('div'); div.className = 'line'+(cls?' '+cls:''); div.textContent = s; out.appendChild(div); out.scrollTop = out.scrollHeight; }
+function printLines(lines, cls){ lines.forEach(l => print(l, cls)); }
+function promptEcho(cmd){ print(`user@${state.hostname}:~$ ${cmd}`); }
+function updateUI(){
+  $('#svc').textContent = `apache2: ${labelSvc(state.services.apache2)} • dnsmasq: ${labelSvc(state.services.dnsmasq)} • smbd: ${labelSvc(state.services.smbd)} • nmbd: ${labelSvc(state.services.nmbd)}`;
+  $('#pkg').textContent = `apache2: ${state.packages.apache2?'telepítve':'nincs'} • dnsmasq: ${state.packages.dnsmasq?'telepítve':'nincs'} • samba: ${state.packages.samba?'telepítve':'nincs'}`;
+}
+function labelSvc(s){ return s==='running'?'fut':s==='failed'?'hiba':'áll'; }
+
+function tokenize(s){
+  const re = /"([^"]*)"|'([^']*)'|(\S+)/g; const t=[]; let m;
+  while((m=re.exec(s))!==null) t.push(m[1]||m[2]||m[3]); return t;
+}
+
+function runCommand(){
+  const raw = input.value.trim(); if(!raw) return;
+  state.history.push(raw);
+  promptEcho(raw);
+  input.value='';
+  const [cmd, ...args] = tokenize(raw);
+  const handler = commands[cmd] || commands.__default__;
+  try { handler(args, raw); } catch(e){ print(`Hiba: ${e.message}`, 'err'); }
+  updateUI();
+}
+
+$('#run').addEventListener('click', runCommand);
+input.addEventListener('keydown', e => { if (e.key==='Enter') runCommand(); });
+
+/* ====================== PARANCSOK ====================== */
+const commands = {
+  /* Alap */
+  help(){
+    print('Elérhető fő parancsok:');
+    printLines([
+      '  ls, pwd, nano, cd, mkdir, rmdir, touch, rm, cp, mv, cat, echo, tee, chmod, chown',
+      '  grep, sed, head, tail, wc, find',
+      '  uname, date, env, export, which, type, clear, history',
+      '  whoami, id, adduser, useradd, groupadd',
+      '  ps, kill, top',
+      '  ip a, ip route, ping, hostname, hostnamectl',
+      '  apt update/upgrade/install/remove/purge, dpkg -l',
+      '  systemctl/service start/stop/restart/status apache2|dnsmasq|smbd|nmbd'
+    ]);
+  },
+  clear(){ out.innerHTML=''; },
+
+  /* Fájlrendszer */
+  pwd(){ print(fs.cwd); },
+  ls(args){
+    const path = args[0] || fs.cwd;
+    const list = fs.ls(path);
+    print(list.join('  '));
+  },
+  cd(args){
+    const p = fs.resolve(args[0]||'/home/user');
+    if (!fs.isDir(p)) return print('cd: nincs ilyen könyvtár', 'err');
+    fs.cwd = p;
+  },
+  mkdir(args){
+    if (!args[0]) return print('Használat: mkdir <dir>', 'warn');
+    fs.mkdir(args[0]); print('kész', 'ok');
+  },
+  rmdir(args){
+    if (!args[0]) return print('Használat: rmdir <dir>', 'warn');
+    fs.rmdir(args[0]); print('kész', 'ok');
+  },
+  touch(args){
+    if (!args[0]) return print('Használat: touch <file>', 'warn');
+    const p = fs.resolve(args[0]); fs.write(p, (fs.exists(p)?fs.read(p):'')); print('kész', 'ok');
+  },
+  rm(args){
+    if (!args[0]) return print('Használat: rm <file>', 'warn');
+    fs.rm(args[0]); print('kész', 'ok');
+  },
+  cp(args){
+    if (args.length<2) return print('Használat: cp <src> <dst>', 'warn');
+    fs.cp(args[0], args[1]); print('kész', 'ok');
+  },
+  mv(args){
+    if (args.length<2) return print('Használat: mv <src> <dst>', 'warn');
+    fs.mv(args[0], args[1]); print('kész', 'ok');
+  },
+  cat(args){
+    if (!args[0]) return print('Használat: cat <file>', 'warn');
+    try { print(fs.read(args[0])); } catch(e){ print('cat: '+e.message, 'err'); }
+  },
+  echo(args, raw){
+    // támogatja > és >> átirányítást
+    const redir = raw.match(/(>>|>)\s*(\S.*)$/);
+    const msgMatch = raw.match(/^echo\s+([\s\S]*)$/);
+    const body = msgMatch ? msgMatch[1].replace(/(>>|>).*$/,'').trim() : '';
+    const text = body.replace(/^"(.*)"$/,'$1').replace(/^'(.*)'$/,'$1');
+    if (redir){
+      const op = redir[1]; const target = redir[2].trim();
+      if (op==='>') fs.write(target, text+'\n'); else fs.append(target, text+'\n');
+      print(`mentve: ${fs.resolve(target)}`, 'ok');
+      // ha dnsmasq conf módosul, építsük újra override-okat
+      if (fs.resolve(target) === '/etc/dnsmasq.conf') rebuildDnsOverrides();
+      if (fs.resolve(target) === '/etc/apache2/apache2.conf') {/* semmi */}
+      if (fs.resolve(target) === '/etc/samba/smb.conf') {/* semmi */}
+    } else {
+      print(text);
+    }
+  },
+  tee(args, raw){
+    // például: echo 'x' | tee file — itt csak tee file 'echo-val' kombináció helyett, egyszerűsítve
+    const target = args[0];
+    if (!target) return print('Használat: tee <file>', 'warn');
+    fs.write(target, ''); print('mentve: '+fs.resolve(target),'ok');
+  },
+  chmod(args){
+    if (args.length<2) return print('Használat: chmod <mode> <file>', 'warn');
+    // szimuláció: nincs tényleges jog, csak elfogadás
+    if (!fs.exists(args[1])) return print('chmod: nincs ilyen fájl', 'err');
+    print('kész', 'ok');
+  },
+  chown(args){
+    if (args.length<2) return print('Használat: chown <user> <file>', 'warn');
+    if (!fs.exists(args[1])) return print('chown: nincs ilyen fájl', 'err');
+    print('kész', 'ok');
+  },
+  find(args){
+    const dir = fs.resolve(args[0]||'.');
+    const res = Object.keys(fs.tree).filter(k => k.startsWith(dir));
+    print(res.join('\n'));
+  },
+
+  /* Szöveg */
+  grep(args){
+    const pat = args[0]; const file = args[1];
+    if (!pat || !file) return print('Használat: grep <minta> <file>', 'warn');
+    try {
+      const lines = fs.read(file).split('\n').filter(l => l.includes(pat));
+      print(lines.join('\n'));
+    } catch(e){ print('grep: '+e.message, 'err'); }
+  },
+  sed(args){
+    // nagyon alap: sed 's/a/b/g' file
+    const script = args[0]; const file = args[1];
+    if (!script || !file) return print('Használat: sed \'s/a/b/g\' <file>', 'warn');
+    const m = script.match(/s\/(.*)\/(.*)\/g?/);
+    if (!m) return print('sed: nem támogatott script', 'err');
+    try {
+      const content = fs.read(file).split('\n').map(l => l.split(m[1]).join(m[2])).join('\n');
+      print(content);
+    } catch(e){ print('sed: '+e.message, 'err'); }
+  },
+  head(args){
+    const file = args[0]; const n = Number(args[1]||10);
+    if(!file) return print('Használat: head <file> [n]', 'warn');
+    try { print(fs.read(file).split('\n').slice(0,n).join('\n')); } catch(e){ print('head: '+e.message, 'err'); }
+  },
+  tail(args){
+    const file = args[0]; const n = Number(args[1]||10);
+    if(!file) return print('Használat: tail <file> [n]', 'warn');
+    try { const a=fs.read(file).split('\n'); print(a.slice(Math.max(0,a.length-n)).join('\n')); } catch(e){ print('tail: '+e.message, 'err'); }
+  },
+  wc(args){
+    const file = args[0]; if (!file) return print('Használat: wc <file>', 'warn');
+    try { const c=fs.read(file); const lines=c.split('\n').length; const words=c.trim()?c.trim().split(/\s+/).length:0; print(`${lines} ${words} ${c.length} ${file}`); } catch(e){ print('wc: '+e.message,'err'); }
+  },
+
+  /* Folyamatok */
+  ps(){
+    const procs = state.processes.table;
+    if (procs.length===0) return print('PID TTY      STAT   CMD');
+    print('PID TTY      STAT   CMD');
+    procs.forEach(p => print(`${p.pid} pts/0    S      ${p.cmd}`));
+  },
+  kill(args){
+    const pid = Number(args[0]); if (!pid) return print('Használat: kill <pid>', 'warn');
+    const idx = state.processes.table.findIndex(p => p.pid===pid);
+    if (idx<0) return print('kill: nincs ilyen PID', 'err');
+    state.processes.table.splice(idx,1); print('kész', 'ok');
+  },
+  top(){
+    printLines([
+      'top - 00:00:00 up 10 days,  1 user,  load average: 0.12, 0.08, 0.01',
+      'Tasks:  72 total,   1 running, 71 sleeping,   0 stopped,   0 zombie',
+      '%Cpu(s):  1.2 us,  0.5 sy,  0.0 ni, 98.0 id,  0.3 wa,  0.0 hi,  0.0 si,  0.0 st',
+      'MiB Mem :  3932.0 total,  155.0 free,  1024.0 used,  2753.0 buff/cache',
+      'MiB Swap:  2048.0 total,  2048.0 free,     0.0 used.  2800.0 avail Mem'
+    ]);
+  },
+
+  /* Felhasználók */
+  whoami(){ print(state.env.USER); },
+  id(){ print('uid=1000(user) gid=1000(user) groups=1000(user),27(sudo)'); },
+  adduser(args){ const name=args[0]; if(!name) return print('Használat: adduser <név>','warn'); print(`Felhasználó létrehozva (szim): ${name}`,'ok'); },
+  useradd(args){ const name=args[0]; if(!name) return print('Használat: useradd <név>','warn'); print(`Felhasználó létrehozva (szim): ${name}`,'ok'); },
+  groupadd(args){ const g=args[0]; if(!g) return print('Használat: groupadd <név>','warn'); print(`Csoport létrehozva (szim): ${g}`,'ok'); },
+
+  /* Rendszer */
+  uname(args){ if(args[0]==='-a') print('Linux ubuntu-sim 5.15.0-sim #1 SMP x86_64 GNU/Linux'); else print('Linux'); },
+  date(){ print(new Date().toString()); },
+  env(){ Object.entries(state.env).forEach(([k,v]) => print(`${k}=${v}`)); },
+  export(args){
+    const kv = args[0]; if(!kv || !kv.includes('=')) return print('Használat: export KEY=VALUE','warn');
+    const [k,v] = kv.split('='); state.env[k]=v; print('kész','ok');
+  },
+  which(args){
+    const bin = args[0]; if(!bin) return print('Használat: which <cmd>','warn');
+    if (commands[bin]) print(`/usr/bin/${bin}`); else print('', 'err');
+  },
+  type(args){
+    const cmd = args[0]; if(!cmd) return print('Használat: type <cmd>','warn');
+    if (commands[cmd]) print(`${cmd} is a simulated builtin`); else print(`${cmd} not found`, 'err');
+  },
+  history(){
+    state.history.forEach((c,i)=>print(`${i+1}  ${c}`));
+  },
+
+  /* Hálózat + DNS */
+  ip(args){
+    const sub = args[0];
+    if (sub==='a'){
+      printLines([
+        '2: eth0: <BROADCAST,MULTICAST,UP> mtu 1500',
+        '    inet 192.168.1.100/24 brd 192.168.1.255 scope global eth0',
+        '    inet6 fe80::1234:abcd:5678:ef01/64 scope link'
+      ]);
+    } else if (sub==='route'){
+      print('default via 192.168.1.1 dev eth0\n192.168.1.0/24 dev eth0 proto kernel scope link src 192.168.1.100');
+    } else {
+      print('Használat: ip a | ip route','warn');
+    }
+  },
+  ping(args){
+    const host = args[0] || '8.8.8.8';
+    const ip = resolveHost(host);
+    print(`PING ${host} (${ip}): icmp_seq=1 ttl=57 time=12.3 ms`);
+    print(`PING ${host} (${ip}): icmp_seq=2 ttl=57 time=13.1 ms`);
+  },
+  hostname(args){
+  // Alap: mindig IP-t írjon ki
+  if (args.length === 0) {
+    return print("192.168.1.100"); // szimulált eth0 IP
+  }
+  if (args[0] === "-I") {
+    return print("192.168.1.100 127.0.0.1");
+  }
+  if (args[0] === "-i") {
+    return print("192.168.1.100");
+  }
+  // minden más esetben is IP-t ad vissza
+  return print("192.168.1.100");
+},
+  hostnamectl(args){
+  printLines([
+    " Static hostname: root",
+    "       Operating System: Ubuntu (Simulated)",
+    "               Kernel: 5.15.0-sim",
+    "         Architecture: x86_64"
+  ]);
+},
+
+  /* APT + DPKG */
+  apt(args){
+    const sub = args[0];
+    if (!sub) return print('Használat: apt <update|upgrade|install|remove|purge>', 'warn');
+    switch(sub){
+      case 'update':
+        state.aptUpdated = true; print('Csomaglisták letöltése... Kész.','ok'); break;
+      case 'upgrade':
+        if (!state.aptUpdated) print('Figyelmeztetés: előbb apt update ajánlott','warn');
+        print('Csomagok frissítése... Nincs frissíthető csomag.','ok'); break;
+      case 'install':
+        const pkg = args[1]; if(!pkg) return print('Használat: apt install <csomag>','warn');
+        if (!state.aptCache.includes(pkg)) return print(`E: Nem található csomag: ${pkg}`,'err');
+        installPkg(pkg);
+        break;
+      case 'remove':
+        removePkg(args[1]); break;
+      case 'purge':
+        purgePkg(args[1]); break;
+      default:
+        print('Ismeretlen apt alparancs','err');
+    }
+  },
+  'dpkg'(args){
+    if (args[0]==='-l'){
+      const rows = [
+        'ii  base-files  1.0  amd64  Ubuntu base',
+        state.packages.apache2 ? 'ii  apache2  2.4  amd64  Apache HTTP Server' : 'rc  apache2  2.4  amd64  Apache HTTP Server',
+        state.packages.dnsmasq ? 'ii  dnsmasq  2.89 amd64  Lightweight DNS forwarder' : 'rc  dnsmasq  2.89 amd64  Lightweight DNS forwarder',
+        state.packages.samba ? 'ii  samba     4.18 amd64  SMB/CIFS server' : 'rc  samba     4.18 amd64  SMB/CIFS server'
+      ];
+      print(rows.join('\n'));
+    } else {
+      print('Használat: dpkg -l','warn');
+    }
+  },
+
+  /* Szolgáltatáskezelés */
+  systemctl(args){ handleService('systemctl', args); },
+  service(args){ handleService('service', args); },
+
+  /* Web */
+  curl(args){
+    const url = args[0];
+    if (!url) return print('Használat: curl <url>', 'warn');
+    if (url.startsWith('http://localhost') || url.startsWith('http://127.0.0.1')){
+      if (state.services.apache2!=='running') return print('curl: kapcsolat elutasítva (apache2 nem fut)','err');
+      const index = fs.read('/var/www/html/index.html');
+      print(index);
+    } else {
+      print('<html><body><p>Szimulált HTTP válasz</p></body></html>');
+    }
+  },
+
+  /* Alapértelmezett */
+  __default__(args, raw){
+    print(`Ismeretlen parancs: ${raw.split(' ')[0]}`, 'err');
+  }
+};
+
+/* ====================== SZOLGÁLTATÁSOK ====================== */
+function handleService(mode, args){
+  const action = args[0], svc = args[1];
+  if (!action || !svc) return print(`Használat: ${mode} <start|stop|restart|status> <apache2|dnsmasq|smbd|nmbd>`, 'warn');
+
+  // csomag ellenőrzés
+  const map = { apache2:'apache2', dnsmasq:'dnsmasq', smbd:'samba', nmbd:'samba' };
+  const pkgNeeded = map[svc];
+  if (!pkgNeeded) return print('Ismeretlen szolgáltatás: '+svc, 'err');
+  if (!state.packages[pkgNeeded]) return print(`Hiba: ${pkgNeeded} nincs telepítve. apt install ${pkgNeeded}`, 'err');
+
+  switch(action){
+    case 'start':
+      state.services[svc] = 'running';
+      print(`${svc} elindítva.`, 'ok');
+      break;
+    case 'stop':
+      state.services[svc] = 'stopped';
+      print(`${svc} leállítva.`);
+      break;
+    case 'restart':
+      state.services[svc] = 'running';
+      print(`${svc} újraindítva.`, 'ok');
+      break;
+    case 'status':
+      const s = state.services[svc];
+      print(`${svc}.service - ${svc} (szimulált)
+  Loaded: loaded (/etc/systemd/system/${svc}.service; enabled; preset: enabled)
+  Active: ${s==='running'?'active (running)':s==='failed'?'failed':'inactive'}
+  Docs: man:${svc}(8)`);
+      break;
+    default:
+      print('Ismeretlen művelet: '+action, 'err');
+  }
+}
+
+/* ====================== APT MŰVELETEK ====================== */
+function installPkg(pkg){
+  if (pkg==='apache2'){
+    if (state.packages.apache2) return print('apache2 már telepítve');
+    state.packages.apache2 = true;
+    printLines(['Csomag kiválasztása: apache2','Letöltés... 100%','Konfigurálás... kész','apache2 telepítve'], 'ok');
+  } else if (pkg==='dnsmasq'){
+    if (state.packages.dnsmasq) return print('dnsmasq már telepítve');
+    state.packages.dnsmasq = true;
+    printLines(['Csomag kiválasztása: dnsmasq','Letöltés... 100%','Konfigurálás... kész','dnsmasq telepítve'], 'ok');
+  } else if (pkg==='samba'){
+    if (state.packages.samba) return print('samba már telepítve');
+    state.packages.samba = true;
+    printLines(['Csomag kiválasztása: samba','Letöltés... 100%','Konfigurálás... kész','samba (smbd,nmbd) telepítve'], 'ok');
+  } else {
+    print(`E: Nem támogatott vagy ismeretlen csomag: ${pkg}`, 'err');
+  }
+}
+
+function removePkg(pkg){
+  if (!pkg) return print('Használat: apt remove <csomag>','warn');
+  if (!state.packages[pkg]) return print(`${pkg} nincs telepítve`);
+  state.packages[pkg] = false;
+  // kapcsolódó szolgáltatásokat állítsuk le
+  if (pkg==='samba'){ state.services.smbd='stopped'; state.services.nmbd='stopped'; }
+  if (pkg==='apache2'){ state.services.apache2='stopped'; }
+  if (pkg==='dnsmasq'){ state.services.dnsmasq='stopped'; state.dns.overrides={}; }
+  print(`${pkg} eltávolítva`, 'ok');
+}
+function purgePkg(pkg){
+  if (!pkg) return print('Használat: apt purge <csomag>','warn');
+  removePkg(pkg);
+  // konfiguráció "törlése"
+  if (pkg==='apache2'){ fs.write('/etc/apache2/apache2.conf','# Apache2 Config (sim)\nDocumentRoot /var/www/html\n'); }
+  if (pkg==='dnsmasq'){ fs.write('/etc/dnsmasq.conf','# dnsmasq (sim)\n'); state.dns.overrides={}; }
+  if (pkg==='samba'){ fs.write('/etc/samba/smb.conf','[global]\n  workgroup = WORKGROUP\n  server role = standalone server\n'); }
+  print(`${pkg} konfigurációk törölve (szim)`, 'ok');
+}
+
+/* ====================== DNSMASQ SZIMULÁCIÓ ====================== */
+function rebuildDnsOverrides(){
+  // nagyon egyszerű parser: address=/domain/IP sorok
+  const lines = fs.read('/etc/dnsmasq.conf').split('\n');
+  const map = {};
+  lines.forEach(l=>{
+    const m = l.match(/address=\/([^\/]+)\/(\d+\.\d+\.\d+\.\d+)/);
+    if (m) map[m[1].trim()] = m[2].trim();
+  });
+  state.dns.overrides = map;
+}
+function resolveHost(host){
+  // ha számszerű IP, térj vissza
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(host)) return host;
+  // override?
+  if (state.dns.overrides[host]) return state.dns.overrides[host];
+  // hosts?
+  const hostLines = fs.read('/etc/hosts').split('\n');
+  for (const l of hostLines){
+    const parts = l.trim().split(/\s+/);
+    if (parts.length>=2 && parts.slice(1).includes(host)) return parts[0];
+  }
+  // egyébként "külső" DNS
+  return '93.184.216.34'; // example.org IP mintázat
+}
+
+/* ====================== KEZDŐ KIÍRÁS ====================== */
+print('Üdv! Ez egy böngészős Ubuntu-terminál emulátor. Írd be: help');
+updateUI();
+commands.nano = function(args){
+  const file = args[0];
+  if (!file) return print("Használat: nano <fájl>", "warn");
+  const path = fs.resolve(file);
+  let content = "";
+  if (fs.exists(path) && fs.isFile(path)) content = fs.read(path);
+  $("#nanoFile").textContent = path;
+  $("#nanoText").value = content;
+  $("#nanoOverlay").style.display = "flex";
+};
+
+// Mentés és kilépés gombok
+$("#nanoSave").addEventListener("click", () => {
+  const path = $("#nanoFile").textContent;
+  const content = $("#nanoText").value;
+  fs.write(path, content);
+  print(`nano: ${path} mentve`, "ok");
+});
+$("#nanoExit").addEventListener("click", () => {
+  $("#nanoOverlay").style.display = "none";
+  print("nano: kilépés");
+});
+
+</script>
+</body>
+</html>
